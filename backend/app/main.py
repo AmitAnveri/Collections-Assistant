@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from app.logger import log_event, new_request_id
 from app.rag import answer_question, get_collection
 from app.schemas import QueryRequest, QueryResponse
+
+DATA_ROOT = Path(__file__).resolve().parents[1] / "data"
+PDF_SUBDIRS = ("invoices", "contracts")
 
 app = FastAPI(title="Invoice-to-Collections RAG Agent")
 
@@ -47,3 +52,19 @@ def query(req: QueryRequest) -> QueryResponse:
     except Exception as e:
         log_event(rid, "api.query.error", error=str(e))
         raise HTTPException(status_code=500, detail=f"RAG pipeline failure: {e}") from e
+
+@app.get("/files/{filename}")
+def get_file(filename: str):
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=404, detail="Only PDF files are downloadable")
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    for sub in PDF_SUBDIRS:
+        path = DATA_ROOT / sub / filename
+        if path.is_file():
+            return FileResponse(
+                path,
+                media_type="application/pdf",
+                filename=filename,
+            )
+    raise HTTPException(status_code=404, detail="File not found")
