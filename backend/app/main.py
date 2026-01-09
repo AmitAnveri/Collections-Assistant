@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
+from app.guardrails import apply_guardrails
 from app.logger import log_event, new_request_id
 from app.rag import answer_question, get_collection
 from app.schemas import QueryRequest, QueryResponse
@@ -38,17 +39,27 @@ def query(req: QueryRequest) -> QueryResponse:
     rid = new_request_id()
     t0 = time.time()
     log_event(rid, "api.query.request", question=req.question)
+    log_event(
+        rid,
+        "diag.api.request_payload",
+        body_keys=sorted(req.model_dump().keys()),
+        question_chars=len(req.question),
+        note="if body_keys == ['question'] only, the frontend sent no conversation history",
+    )
     try:
-        response, _chunks, _ = answer_question(req.question, request_id=rid)
+        response, chunks, _ = answer_question(req.question, request_id=rid)
+        final = apply_guardrails(response, chunks, request_id=rid)
         log_event(
             rid,
             "api.query.response",
             elapsed_ms=int((time.time() - t0) * 1000),
-            answer_chars=len(response.answer),
-            citation_count=len(response.citations),
-            confidence=round(response.confidence, 4),
+            fallback_triggered=final.fallback_triggered,
+            fallback_reason=final.fallback_reason,
+            answer_chars=len(final.answer),
+            citation_count=len(final.citations),
+            confidence=round(final.confidence, 4),
         )
-        return response
+        return final
     except Exception as e:
         log_event(rid, "api.query.error", error=str(e))
         raise HTTPException(status_code=500, detail=f"RAG pipeline failure: {e}") from e
