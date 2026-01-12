@@ -135,6 +135,15 @@ def _confidence(chunks: list[dict], request_id: str | None = None) -> float:
 
 INVOICE_ID_RE = re.compile(r"INV[\s-]?(\d{4,})", re.IGNORECASE)
 
+AGGREGATION_CUE_RE = re.compile(r"\b(all|every|list|how many|which)\b", re.IGNORECASE)
+
+UNPAID_INTENT_RES = [
+    re.compile(p, re.IGNORECASE) for p in [
+        r"\bunpaid\b", r"\boverdue\b", r"\bnot paid\b", r"haven'?t paid",
+        r"\boutstanding\b", r"\bdue\b",
+    ]
+]
+
 _DOC_TYPE_PRIORITY = {"invoice": 0, "contract": 1, "dispute": 2, "payment": 3}
 
 def _extract_invoice_ids(question: str) -> list[str]:
@@ -142,6 +151,12 @@ def _extract_invoice_ids(question: str) -> list[str]:
     for num in INVOICE_ID_RE.findall(question):
         seen[f"INV-{num}"] = None
     return list(seen.keys())
+
+def _has_aggregation_cue(q: str) -> bool:
+    return bool(AGGREGATION_CUE_RE.search(q))
+
+def _has_unpaid_intent(q: str) -> bool:
+    return any(r.search(q) for r in UNPAID_INTENT_RES)
 
 def _chunks_from_get_result(res: dict, distance: float = 0.0) -> list[dict]:
     chunks: list[dict] = []
@@ -174,6 +189,23 @@ def _fetch_chunks_by_invoice_ids(invoice_ids: list[str], request_id: str) -> lis
     )
     return chunks
 
+def _fetch_unpaid_invoice_chunks(request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"$and": [{"paid": False}, {"doc_type": "invoice"}]})
+    chunks = _chunks_from_get_result(res, distance=0.0)
+    chunks.sort(key=lambda c: (
+        -(c["metadata"].get("days_overdue") if c["metadata"].get("days_overdue") is not None else -1),
+        c["metadata"].get("invoice_id") or "",
+    ))
+    log_event(
+        request_id,
+        "router.unpaid.hit",
+        chunks_fetched=len(chunks),
+        distinct_invoices=len({c["metadata"].get("invoice_id") for c in chunks if c["metadata"].get("invoice_id")}),
+        distinct_vendors=len({c["metadata"].get("vendor") for c in chunks if c["metadata"].get("vendor")}),
+    )
+    return chunks
+
 def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
     ids = _extract_invoice_ids(question)
     if ids:
@@ -188,6 +220,9 @@ def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
         )
 
     q = question.lower()
+
+    if _has_aggregation_cue(q) and _has_unpaid_intent(q):
+        return _fetch_unpaid_invoice_chunks(request_id), "unpaid"
 
     return retrieve_top_k(question, request_id=request_id), "dense"
 
