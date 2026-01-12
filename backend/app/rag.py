@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,64 @@ def _confidence(chunks: list[dict], request_id: str | None = None) -> float:
         )
     return val
 
+INVOICE_ID_RE = re.compile(r"INV[\s-]?(\d{4,})", re.IGNORECASE)
+
+_DOC_TYPE_PRIORITY = {"invoice": 0, "contract": 1, "dispute": 2, "payment": 3}
+
+def _extract_invoice_ids(question: str) -> list[str]:
+    seen: dict[str, None] = {}
+    for num in INVOICE_ID_RE.findall(question):
+        seen[f"INV-{num}"] = None
+    return list(seen.keys())
+
+def _chunks_from_get_result(res: dict, distance: float = 0.0) -> list[dict]:
+    chunks: list[dict] = []
+    for i, doc in enumerate(res["documents"]):
+        chunks.append({
+            "id": res["ids"][i],
+            "text": doc,
+            "metadata": res["metadatas"][i],
+            "distance": distance,
+        })
+    return chunks
+
+def _fetch_chunks_by_invoice_ids(invoice_ids: list[str], request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"invoice_id": {"$in": invoice_ids}})
+    chunks = _chunks_from_get_result(res, distance=0.0)
+    chunks.sort(key=lambda c: (
+        _DOC_TYPE_PRIORITY.get(c["metadata"].get("doc_type"), 99),
+        c["metadata"].get("invoice_id") or "",
+    ))
+    found = sorted({c["metadata"].get("invoice_id") for c in chunks})
+    missing = [i for i in invoice_ids if i not in found]
+    log_event(
+        request_id,
+        "router.invoice_lookup.hit",
+        requested=invoice_ids,
+        found_in_db=found,
+        missing_in_db=missing,
+        chunks_fetched=len(chunks),
+    )
+    return chunks
+
+def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
+    ids = _extract_invoice_ids(question)
+    if ids:
+        log_event(request_id, "router.invoice_lookup.match", invoice_ids=ids)
+        chunks = _fetch_chunks_by_invoice_ids(ids, request_id)
+        if chunks:
+            return chunks, "invoice_id"
+        log_event(
+            request_id,
+            "router.invoice_lookup.miss",
+            note="user named specific INV IDs but none exist in DB; falling through to other routers",
+        )
+
+    q = question.lower()
+
+    return retrieve_top_k(question, request_id=request_id), "dense"
+
 def _build_citations(source_files: list[str], chunks: list[dict]) -> list[Citation]:
     by_file: dict[str, list[dict]] = {}
     for c in chunks:
@@ -161,8 +220,8 @@ def answer_question(
 ) -> tuple[QueryResponse, list[dict], str]:
     rid = request_id or new_request_id()
     log_event(rid, "answer_question.start", question=question)
-
-    chunks = retrieve_top_k(question, request_id=rid)
+    chunks, route_name = route_question(question, rid)
+    log_event(rid, "router.decision", route=route_name, chunks_fetched=len(chunks))
 
     if not chunks:
         log_event(rid, "answer_question.no_chunks_retrieved")
@@ -200,7 +259,12 @@ def answer_question(
         ), chunks, rid
 
     if llm_out.answer.strip() == NO_DATA_MESSAGE:
-        log_event(rid, "decision_branch", branch="no_data")
+        log_event(
+            rid,
+            "decision_branch",
+            branch="no_data",
+            note="LLM emitted no-data sentinel; given the retrieved chunks above, it determined the answer is not present",
+        )
         return QueryResponse(
             answer=NO_DATA_MESSAGE,
             citations=[],
