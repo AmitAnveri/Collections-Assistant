@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,167 @@ def _confidence(chunks: list[dict], request_id: str | None = None) -> float:
         )
     return val
 
+INVOICE_ID_RE = re.compile(r"INV[\s-]?(\d{4,})", re.IGNORECASE)
+
+AGGREGATION_CUE_RE = re.compile(r"\b(all|every|list|how many|which)\b", re.IGNORECASE)
+
+UNPAID_INTENT_RES = [
+    re.compile(p, re.IGNORECASE) for p in [
+        r"\bunpaid\b", r"\boverdue\b", r"\bnot paid\b", r"haven'?t paid",
+        r"\boutstanding\b", r"\bdue\b",
+    ]
+]
+
+MONTH_NAMES = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+MONTH_YEAR_RE = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b.*?\b(20\d{2})\b"
+    r"|\b(20\d{2})\b.*?\b(january|february|march|april|may|june|july|august|september|october|november|december)\b",
+    re.IGNORECASE,
+)
+
+_DOC_TYPE_PRIORITY = {"invoice": 0, "contract": 1, "dispute": 2, "payment": 3}
+
+def _extract_invoice_ids(question: str) -> list[str]:
+    seen: dict[str, None] = {}
+    for num in INVOICE_ID_RE.findall(question):
+        seen[f"INV-{num}"] = None
+    return list(seen.keys())
+
+def _has_aggregation_cue(q: str) -> bool:
+    return bool(AGGREGATION_CUE_RE.search(q))
+
+def _has_unpaid_intent(q: str) -> bool:
+    return any(r.search(q) for r in UNPAID_INTENT_RES)
+
+def _extract_month_year(q: str) -> tuple[int | None, int | None]:
+    m = MONTH_YEAR_RE.search(q)
+    if not m:
+        return None, None
+    month_token = (m.group(1) or m.group(4) or "").lower()
+    year_token = m.group(2) or m.group(3)
+    if not month_token or not year_token:
+        return None, None
+    return MONTH_NAMES.get(month_token), int(year_token)
+
+def _chunks_from_get_result(res: dict, distance: float = 0.0) -> list[dict]:
+    chunks: list[dict] = []
+    for i, doc in enumerate(res["documents"]):
+        chunks.append({
+            "id": res["ids"][i],
+            "text": doc,
+            "metadata": res["metadatas"][i],
+            "distance": distance,
+        })
+    return chunks
+
+def _fetch_chunks_by_invoice_ids(invoice_ids: list[str], request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"invoice_id": {"$in": invoice_ids}})
+    chunks = _chunks_from_get_result(res, distance=0.0)
+    chunks.sort(key=lambda c: (
+        _DOC_TYPE_PRIORITY.get(c["metadata"].get("doc_type"), 99),
+        c["metadata"].get("invoice_id") or "",
+    ))
+    found = sorted({c["metadata"].get("invoice_id") for c in chunks})
+    missing = [i for i in invoice_ids if i not in found]
+    log_event(
+        request_id,
+        "router.invoice_lookup.hit",
+        requested=invoice_ids,
+        found_in_db=found,
+        missing_in_db=missing,
+        chunks_fetched=len(chunks),
+    )
+    return chunks
+
+def _fetch_unpaid_invoice_chunks(request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"$and": [{"paid": False}, {"doc_type": "invoice"}]})
+    chunks = _chunks_from_get_result(res, distance=0.0)
+    chunks.sort(key=lambda c: (
+        -(c["metadata"].get("days_overdue") if c["metadata"].get("days_overdue") is not None else -1),
+        c["metadata"].get("invoice_id") or "",
+    ))
+    log_event(
+        request_id,
+        "router.unpaid.hit",
+        chunks_fetched=len(chunks),
+        distinct_invoices=len({c["metadata"].get("invoice_id") for c in chunks if c["metadata"].get("invoice_id")}),
+        distinct_vendors=len({c["metadata"].get("vendor") for c in chunks if c["metadata"].get("vendor")}),
+    )
+    return chunks
+
+def _fetch_all_contract_chunks(request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"doc_type": "contract"})
+    chunks = _chunks_from_get_result(res, distance=0.0)
+    chunks.sort(key=lambda c: c["metadata"].get("source_file") or "")
+    log_event(
+        request_id,
+        "router.contracts.hit",
+        chunks_fetched=len(chunks),
+        distinct_vendors=len({c["metadata"].get("vendor") for c in chunks if c["metadata"].get("vendor")}),
+    )
+    return chunks
+
+def _fetch_payments_in_month(year: int, month: int, request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"doc_type": "payment"})
+    prefix = f"{year:04d}-{month:02d}-"
+    chunks: list[dict] = []
+    for i, doc in enumerate(res["documents"]):
+        if f"paid_date: {prefix}" in doc:
+            chunks.append({
+                "id": res["ids"][i],
+                "text": doc,
+                "metadata": res["metadatas"][i],
+                "distance": 0.0,
+            })
+    log_event(
+        request_id,
+        "router.date_range.hit",
+        year=year,
+        month=month,
+        chunks_fetched=len(chunks),
+    )
+    return chunks
+
+def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
+    ids = _extract_invoice_ids(question)
+    if ids:
+        log_event(request_id, "router.invoice_lookup.match", invoice_ids=ids)
+        chunks = _fetch_chunks_by_invoice_ids(ids, request_id)
+        if chunks:
+            return chunks, "invoice_id"
+        log_event(
+            request_id,
+            "router.invoice_lookup.miss",
+            note="user named specific INV IDs but none exist in DB; falling through to other routers",
+        )
+
+    q = question.lower()
+
+    if "vendor" in q and _has_unpaid_intent(q):
+        return _fetch_unpaid_invoice_chunks(request_id), "vendors_unpaid"
+
+    if _has_aggregation_cue(q) and _has_unpaid_intent(q):
+        return _fetch_unpaid_invoice_chunks(request_id), "unpaid"
+
+    month, year = _extract_month_year(q)
+    if month and year:
+        chunks = _fetch_payments_in_month(year, month, request_id)
+        if chunks:
+            return chunks, "date_range"
+
+    if "contract" in q and (_has_aggregation_cue(q) or "vendor" in q):
+        return _fetch_all_contract_chunks(request_id), "contracts"
+
+    return retrieve_top_k(question, request_id=request_id), "dense"
+
 def _build_citations(source_files: list[str], chunks: list[dict]) -> list[Citation]:
     by_file: dict[str, list[dict]] = {}
     for c in chunks:
@@ -161,8 +323,8 @@ def answer_question(
 ) -> tuple[QueryResponse, list[dict], str]:
     rid = request_id or new_request_id()
     log_event(rid, "answer_question.start", question=question)
-
-    chunks = retrieve_top_k(question, request_id=rid)
+    chunks, route_name = route_question(question, rid)
+    log_event(rid, "router.decision", route=route_name, chunks_fetched=len(chunks))
 
     if not chunks:
         log_event(rid, "answer_question.no_chunks_retrieved")
@@ -200,7 +362,12 @@ def answer_question(
         ), chunks, rid
 
     if llm_out.answer.strip() == NO_DATA_MESSAGE:
-        log_event(rid, "decision_branch", branch="no_data")
+        log_event(
+            rid,
+            "decision_branch",
+            branch="no_data",
+            note="LLM emitted no-data sentinel; given the retrieved chunks above, it determined the answer is not present",
+        )
         return QueryResponse(
             answer=NO_DATA_MESSAGE,
             citations=[],
