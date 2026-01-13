@@ -227,6 +227,19 @@ def _fetch_unpaid_invoice_chunks(request_id: str) -> list[dict]:
     )
     return chunks
 
+def _fetch_all_contract_chunks(request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"doc_type": "contract"})
+    chunks = _chunks_from_get_result(res, distance=0.0)
+    chunks.sort(key=lambda c: c["metadata"].get("source_file") or "")
+    log_event(
+        request_id,
+        "router.contracts.hit",
+        chunks_fetched=len(chunks),
+        distinct_vendors=len({c["metadata"].get("vendor") for c in chunks if c["metadata"].get("vendor")}),
+    )
+    return chunks
+
 def _fetch_payments_in_month(year: int, month: int, request_id: str) -> list[dict]:
     coll = get_collection()
     res = coll.get(where={"doc_type": "payment"})
@@ -275,6 +288,9 @@ def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
         chunks = _fetch_payments_in_month(year, month, request_id)
         if chunks:
             return chunks, "date_range"
+
+    if "contract" in q and (_has_aggregation_cue(q) or "vendor" in q):
+        return _fetch_all_contract_chunks(request_id), "contracts"
 
     return retrieve_top_k(question, request_id=request_id), "dense"
 
