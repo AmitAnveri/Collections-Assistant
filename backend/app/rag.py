@@ -221,6 +221,9 @@ def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
 
     q = question.lower()
 
+    if "vendor" in q and _has_unpaid_intent(q):
+        return _fetch_unpaid_invoice_chunks(request_id), "vendors_unpaid"
+
     if _has_aggregation_cue(q) and _has_unpaid_intent(q):
         return _fetch_unpaid_invoice_chunks(request_id), "unpaid"
 
