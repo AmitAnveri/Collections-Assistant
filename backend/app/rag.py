@@ -144,6 +144,17 @@ UNPAID_INTENT_RES = [
     ]
 ]
 
+MONTH_NAMES = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+}
+
+MONTH_YEAR_RE = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b.*?\b(20\d{2})\b"
+    r"|\b(20\d{2})\b.*?\b(january|february|march|april|may|june|july|august|september|october|november|december)\b",
+    re.IGNORECASE,
+)
+
 _DOC_TYPE_PRIORITY = {"invoice": 0, "contract": 1, "dispute": 2, "payment": 3}
 
 def _extract_invoice_ids(question: str) -> list[str]:
@@ -157,6 +168,16 @@ def _has_aggregation_cue(q: str) -> bool:
 
 def _has_unpaid_intent(q: str) -> bool:
     return any(r.search(q) for r in UNPAID_INTENT_RES)
+
+def _extract_month_year(q: str) -> tuple[int | None, int | None]:
+    m = MONTH_YEAR_RE.search(q)
+    if not m:
+        return None, None
+    month_token = (m.group(1) or m.group(4) or "").lower()
+    year_token = m.group(2) or m.group(3)
+    if not month_token or not year_token:
+        return None, None
+    return MONTH_NAMES.get(month_token), int(year_token)
 
 def _chunks_from_get_result(res: dict, distance: float = 0.0) -> list[dict]:
     chunks: list[dict] = []
@@ -206,6 +227,28 @@ def _fetch_unpaid_invoice_chunks(request_id: str) -> list[dict]:
     )
     return chunks
 
+def _fetch_payments_in_month(year: int, month: int, request_id: str) -> list[dict]:
+    coll = get_collection()
+    res = coll.get(where={"doc_type": "payment"})
+    prefix = f"{year:04d}-{month:02d}-"
+    chunks: list[dict] = []
+    for i, doc in enumerate(res["documents"]):
+        if f"paid_date: {prefix}" in doc:
+            chunks.append({
+                "id": res["ids"][i],
+                "text": doc,
+                "metadata": res["metadatas"][i],
+                "distance": 0.0,
+            })
+    log_event(
+        request_id,
+        "router.date_range.hit",
+        year=year,
+        month=month,
+        chunks_fetched=len(chunks),
+    )
+    return chunks
+
 def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
     ids = _extract_invoice_ids(question)
     if ids:
@@ -226,6 +269,12 @@ def route_question(question: str, request_id: str) -> tuple[list[dict], str]:
 
     if _has_aggregation_cue(q) and _has_unpaid_intent(q):
         return _fetch_unpaid_invoice_chunks(request_id), "unpaid"
+
+    month, year = _extract_month_year(q)
+    if month and year:
+        chunks = _fetch_payments_in_month(year, month, request_id)
+        if chunks:
+            return chunks, "date_range"
 
     return retrieve_top_k(question, request_id=request_id), "dense"
 
