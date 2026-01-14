@@ -351,6 +351,21 @@ def answer_question(
     log_event(rid, "llm.call.done", raw_output=raw)
     llm_out = LLMOutput.model_validate(raw)
 
+    answer_text = (llm_out.answer or "").strip()
+    if not answer_text:
+        log_event(
+            rid,
+            "decision_branch",
+            branch="empty_answer_caught",
+            note="LLM returned blank answer; treating as no-data",
+        )
+        return QueryResponse(
+            answer=NO_DATA_MESSAGE,
+            citations=[],
+            confidence=_confidence(chunks, request_id=rid),
+            fallback_triggered=False,
+        ), chunks, rid
+
     if llm_out.answer.strip() == SCOPE_VIOLATION_TOKEN:
         log_event(rid, "decision_branch", branch="scope_violation")
         return QueryResponse(
