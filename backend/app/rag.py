@@ -133,22 +133,76 @@ def _confidence(chunks: list[dict], request_id: str | None = None) -> float:
         )
     return val
 
+def _diag_counterfactual(question: str, request_id: str) -> None:
+    coll = get_collection()
+    q_lower = question.lower()
+
+    if re.search(r"\b(all|every|list|how many)\b", q_lower) and (
+        "unpaid" in q_lower or "haven't paid" in q_lower or "havent paid" in q_lower or "not paid" in q_lower
+    ):
+        res = coll.get(where={"$and": [{"paid": False}, {"doc_type": "invoice"}]})
+        invoice_ids = sorted({m.get("invoice_id") for m in res["metadatas"] if m.get("invoice_id")})
+        vendors = sorted({m.get("vendor") for m in res["metadatas"] if m.get("vendor")})
+        log_event(
+            request_id,
+            "diag.counterfactual.unpaid_invoices",
+            total_chunks_matching=len(res["ids"]),
+            distinct_invoice_count=len(invoice_ids),
+            distinct_vendor_count=len(vendors),
+            invoice_ids=invoice_ids,
+            vendors=vendors,
+            note="metadata-only fetch via coll.get(where={paid:False, doc_type:invoice}); shows what dense retrieval missed due to TOP_K=5",
+        )
+
+    ids_raw = re.findall(r"INV[\s-]?(\d{4,})", question)
+    if ids_raw:
+        canonical = [f"INV-{i}" for i in ids_raw]
+        res = coll.get(where={"invoice_id": {"$in": canonical}})
+        found = sorted({m.get("invoice_id") for m in res["metadatas"]})
+        missing = [c for c in canonical if c not in found]
+        log_event(
+            request_id,
+            "diag.counterfactual.multi_entity",
+            requested_count=len(canonical),
+            requested=canonical,
+            found_in_db=found,
+            missing_in_db=missing,
+            chunks_available_via_metadata=len(res["ids"]),
+            note=(
+                "user requested N invoices; metadata fetch finds all M of them in DB regardless of count, "
+                "but dense retrieval still capped at TOP_K=5 chunks"
+            ),
+        )
+
+    month_match = re.search(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b",
+        q_lower,
+    )
+    year_match = re.search(r"\b(202\d)\b", question)
+    if month_match and year_match:
+        log_event(
+            request_id,
+            "diag.counterfactual.date_query",
+            month_token=month_match.group(1),
+            year_token=year_match.group(1),
+            note=(
+                "no paid_month / paid_year metadata field exists at ingest (see scripts/ingest.py:143-157); "
+                "only `paid: bool` is indexed. date-range queries must rely on embedding similarity, which is weak for dates."
+            ),
+        )
+
 INVOICE_ID_RE = re.compile(r"INV[\s-]?(\d{4,})", re.IGNORECASE)
-
 AGGREGATION_CUE_RE = re.compile(r"\b(all|every|list|how many|which)\b", re.IGNORECASE)
-
 UNPAID_INTENT_RES = [
     re.compile(p, re.IGNORECASE) for p in [
         r"\bunpaid\b", r"\boverdue\b", r"\bnot paid\b", r"haven'?t paid",
         r"\boutstanding\b", r"\bdue\b",
     ]
 ]
-
 MONTH_NAMES = {
     "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
     "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
 }
-
 MONTH_YEAR_RE = re.compile(
     r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\b.*?\b(20\d{2})\b"
     r"|\b(20\d{2})\b.*?\b(january|february|march|april|may|june|july|august|september|october|november|december)\b",
@@ -323,6 +377,11 @@ def answer_question(
 ) -> tuple[QueryResponse, list[dict], str]:
     rid = request_id or new_request_id()
     log_event(rid, "answer_question.start", question=question)
+    try:
+        _diag_counterfactual(question, rid)
+    except Exception as e:
+        log_event(rid, "diag.counterfactual.error", error=str(e))
+
     chunks, route_name = route_question(question, rid)
     log_event(rid, "router.decision", route=route_name, chunks_fetched=len(chunks))
 
@@ -350,6 +409,21 @@ def answer_question(
     raw = generate_json(QA_SYSTEM_PROMPT, user_prompt, LLM_OUTPUT_SCHEMA)
     log_event(rid, "llm.call.done", raw_output=raw)
     llm_out = LLMOutput.model_validate(raw)
+
+    answer_text = (llm_out.answer or "").strip()
+    if not answer_text:
+        log_event(
+            rid,
+            "decision_branch",
+            branch="empty_answer_caught",
+            note="LLM returned blank answer; treating as no-data",
+        )
+        return QueryResponse(
+            answer=NO_DATA_MESSAGE,
+            citations=[],
+            confidence=_confidence(chunks, request_id=rid),
+            fallback_triggered=False,
+        ), chunks, rid
 
     if llm_out.answer.strip() == SCOPE_VIOLATION_TOKEN:
         log_event(rid, "decision_branch", branch="scope_violation")
