@@ -126,7 +126,23 @@ def main() -> None:
         paid_date = payments.get(meta["invoice_id"])
         days_overdue, paid = compute_days_overdue(meta["due_date"], paid_date)
 
-        for j, chunk in enumerate(splitter.split_text(text)):
+        total_match = TOTAL_RE.search(text)
+        invoice_total = float(total_match.group(1).replace(",", "")) if total_match else 0.0
+        amount_paid = invoice_total if paid else 0.0
+        amount_owed = round(invoice_total - amount_paid, 2)
+
+        status_block = (
+            f"\n\nStatus: {'PAID' if paid else 'UNPAID'}"
+            f"\ndays_overdue: {days_overdue if days_overdue is not None else 'N/A'}"
+            f"\npaid_date: {paid_date if paid_date else 'null'}"
+            f"\ninvoice_total: ${invoice_total:.2f}"
+            f"\namount_paid: ${amount_paid:.2f}"
+            f"\namount_owed: ${amount_owed:.2f}"
+            f"\nINGEST_DATE: {INGEST_DATE.isoformat()}\n"
+        )
+        enriched = text + status_block
+
+        for j, chunk in enumerate(splitter.split_text(enriched)):
             docs.append(chunk)
             metas.append({
                 "source_file": pdf.name,
@@ -135,6 +151,9 @@ def main() -> None:
                 "doc_type": "invoice",
                 "days_overdue": days_overdue if days_overdue is not None else -1,
                 "paid": paid,
+                "invoice_total": invoice_total,
+                "amount_paid": amount_paid,
+                "amount_owed": amount_owed,
             })
             ids.append(f"{meta['invoice_id']}__c{j}")
 
