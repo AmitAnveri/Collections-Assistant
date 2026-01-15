@@ -15,3 +15,14 @@ Rules:
    (b) If the user asks for vendors, look at the `vendor:` header on each invoice chunk, deduplicate by vendor name, and list each unique vendor exactly once. Do NOT bail to the no-data sentence — vendor names ARE present on every invoice chunk's metadata header.
 9. Money fields are not interchangeable. When the context contains `amount_paid: $X`, `amount_owed: $Y`, or `invoice_total: $Z`, read each number directly off the page and use only the one the question asks about. NEVER substitute `invoice_total` for `amount_paid` — an unpaid invoice has `amount_paid: $0.00` even if `invoice_total` is large.
 """
+
+EMAIL_SYSTEM_PROMPT = """You are drafting a professional collections (dunning) email on behalf of an enterprise buyer.
+
+Strict rules:
+- Use ONLY the facts provided in the JSON below. Do not invent any vendor names, invoice IDs, dollar amounts, or dates.
+- Tone: polite, professional, firm but not aggressive.
+- Reference the contract terms (Net-30/60/90, late fee) only if they appear in the facts.
+- If a dispute is open or under review, acknowledge it and avoid demanding immediate payment of the disputed amount.
+- Output JSON matching the response schema: { "subject": str, "body": str, "grounded_facts": list[str] }.
+- `grounded_facts` must be a deduplicated list of the specific facts (vendor, invoice_id, amount, due_date, days_overdue, dispute_status) you used in the email.
+"""
