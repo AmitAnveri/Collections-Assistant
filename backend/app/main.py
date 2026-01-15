@@ -7,10 +7,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
+from app.email_drafter import draft_email
 from app.guardrails import apply_guardrails
 from app.logger import log_event, new_request_id
 from app.rag import answer_question, get_collection
-from app.schemas import QueryRequest, QueryResponse
+from app.schemas import (
+    DraftEmailRequest,
+    EmailResponse,
+    QueryRequest,
+    QueryResponse,
+)
 
 DATA_ROOT = Path(__file__).resolve().parents[1] / "data"
 PDF_SUBDIRS = ("invoices", "contracts")
@@ -63,6 +69,27 @@ def query(req: QueryRequest) -> QueryResponse:
     except Exception as e:
         log_event(rid, "api.query.error", error=str(e))
         raise HTTPException(status_code=500, detail=f"RAG pipeline failure: {e}") from e
+
+@app.post("/draft-email", response_model=EmailResponse)
+def draft(req: DraftEmailRequest) -> EmailResponse:
+    rid = new_request_id()
+    t0 = time.time()
+    log_event(rid, "api.draft_email.request", invoice_id=req.invoice_id)
+    try:
+        result = draft_email(req.invoice_id, request_id=rid)
+        log_event(
+            rid,
+            "api.draft_email.response",
+            elapsed_ms=int((time.time() - t0) * 1000),
+            fallback_triggered=result.fallback_triggered,
+            fallback_reason=result.fallback_reason,
+            subject_chars=len(result.subject),
+            body_chars=len(result.body),
+        )
+        return result
+    except Exception as e:
+        log_event(rid, "api.draft_email.error", error=str(e))
+        raise HTTPException(status_code=500, detail=f"Email drafter failure: {e}") from e
 
 @app.get("/files/{filename}")
 def get_file(filename: str):
