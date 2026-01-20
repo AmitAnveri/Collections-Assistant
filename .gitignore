@@ -22,7 +22,3 @@ backend/logs/
 .idea/
 .vscode/
 
-backend/scripts/diag_run_workflows.py
-
-# Personal long-form architecture notes — never commit
-MY_UNDERSTANDING.md
